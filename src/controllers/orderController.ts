@@ -1,5 +1,6 @@
 import { prisma } from "../db";
 import { OrderModel, toOrderModel } from "../models/order";
+import { calculateOrderPricing } from "../services/pricing";
 import { syncDraftInvoice } from "./invoiceController";
 
 const orderInclude = {
@@ -20,49 +21,18 @@ export async function listOrders(): Promise<OrderModel[]> {
 
   return rows.map((row) => {
     const model = toOrderModel(row);
+    if (row.invoice?.postedAt != null) return model;
+
     const combos = allCombos.filter(
       (combo) => combo.customerId === row.customerId || combo.customerId === null
     );
-    const productIds = row.items.map((item) => item.productId);
-    let orderTotal = 0;
-    for (const item of row.items) {
-      const schedule =
-        (item.rate.tiers as unknown as
-          | { upTo: number | null; unitPrice: number; floor?: number | null; ceiling?: number | null }[]
-          | null) ?? [];
-      let charge: number;
-      if (schedule.length === 0 || item.quantity <= 0) {
-        charge = item.quantity * item.rate.unitPrice;
-      } else {
-        charge = 0;
-        let covered = 0;
-        for (const band of [...schedule].sort(
-          (a, b) => (a.upTo ?? Infinity) - (b.upTo ?? Infinity)
-        )) {
-          const limit = band.upTo ?? Infinity;
-          const unitsHere = Math.min(item.quantity, limit) - covered;
-          if (unitsHere > 0) {
-            let bandCharge = unitsHere * band.unitPrice;
-            if (band.floor != null && bandCharge < band.floor) bandCharge = band.floor;
-            if (band.ceiling != null && bandCharge > band.ceiling) bandCharge = band.ceiling;
-            charge += bandCharge;
-          }
-          covered = limit;
-          if (limit >= item.quantity) break;
-        }
-      }
-      for (const combo of combos) {
-        const comboProductIds = combo.products.map((p) => p.id);
-        if (
-          comboProductIds.every((pid) => productIds.includes(pid)) &&
-          comboProductIds.includes(item.productId)
-        ) {
-          charge = charge * (1 - combo.percentOff / 100);
-        }
-      }
-      orderTotal += charge;
-    }
-    model.total = orderTotal;
+    const pricing = calculateOrderPricing(row.items, combos);
+    model.items = model.items.map((item, index) => ({
+      ...item,
+      unitPrice: pricing.items[index].unitPrice,
+      amount: pricing.items[index].amount,
+    }));
+    model.total = pricing.total;
     return model;
   });
 }
@@ -73,54 +43,20 @@ export async function getOrder(orderId: string): Promise<OrderModel> {
     include: orderInclude,
   });
   const model = toOrderModel(row);
+  if (row.invoice?.postedAt != null) return model;
 
-  // Price the order fresh for the detail view; nothing is stored on the order.
+  // Mutable order views use the current rates and one shared pricing result.
   const combos = await prisma.comboDiscount.findMany({
     where: { OR: [{ customerId: row.customerId }, { customerId: null }] },
     include: { products: true },
   });
-  const idsInOrder = row.items.map((item) => item.productId);
-  model.items = row.items.map((item, index) => {
-    let unitPrice = item.rate.unitPrice;
-    const tiers =
-      (item.rate.tiers as unknown as
-        | { upTo: number | null; unitPrice: number; floor?: number | null; ceiling?: number | null }[]
-        | null) ?? [];
-    if (tiers.length > 0 && item.quantity > 0) {
-      let total = 0;
-      let lower = 0;
-      for (const interval of [...tiers].sort(
-        (a, b) => (a.upTo ?? Infinity) - (b.upTo ?? Infinity)
-      )) {
-        const upper = interval.upTo ?? Infinity;
-        const units = Math.min(item.quantity, upper) - lower;
-        if (units > 0) {
-          let charge = units * interval.unitPrice;
-          if (interval.floor != null && charge < interval.floor) charge = interval.floor;
-          if (interval.ceiling != null && charge > interval.ceiling) charge = interval.ceiling;
-          total += charge;
-        }
-        lower = upper;
-        if (upper >= item.quantity) break;
-      }
-      unitPrice = total / item.quantity;
-    }
-    for (const combo of combos) {
-      const comboProductIds = combo.products.map((p) => p.id);
-      if (
-        comboProductIds.every((pid) => idsInOrder.includes(pid)) &&
-        comboProductIds.includes(item.productId)
-      ) {
-        unitPrice = unitPrice * (1 - combo.percentOff / 100);
-      }
-    }
-    return {
-      ...model.items[index],
-      unitPrice,
-      amount: unitPrice * item.quantity,
-    };
-  });
-  model.total = model.items.reduce((sum, item) => sum + item.amount, 0);
+  const pricing = calculateOrderPricing(row.items, combos);
+  model.items = model.items.map((item, index) => ({
+    ...item,
+    unitPrice: pricing.items[index].unitPrice,
+    amount: pricing.items[index].amount,
+  }));
+  model.total = pricing.total;
   return model;
 }
 
@@ -228,7 +164,46 @@ export async function saveOrder(
     comment?: { author?: string; body: string };
   }
 ): Promise<OrderModel> {
-  const order = await prisma.order.findUniqueOrThrow({ where: { id: orderId } });
+  const order = await prisma.order.findUniqueOrThrow({
+    where: { id: orderId },
+    include: { invoice: { select: { status: true } } },
+  });
+  const hasCoreMutation =
+    input.customerId !== undefined ||
+    input.orderDate !== undefined ||
+    input.notes !== undefined ||
+    input.items !== undefined;
+
+  if (order.invoice && order.invoice.status !== "DRAFT" && hasCoreMutation) {
+    throw new Error("Posted orders cannot be modified");
+  }
+
+  const requestedItemIds = input.items?.map((item) => item.id) ?? [];
+  if (requestedItemIds.length > 0) {
+    const ownedItems = await prisma.orderItem.findMany({
+      where: { orderId, id: { in: requestedItemIds } },
+      select: { id: true },
+    });
+    const ownedItemIds = new Set(ownedItems.map((item) => item.id));
+    if (requestedItemIds.some((id) => !ownedItemIds.has(id))) {
+      throw new Error("Every updated item must belong to the target order");
+    }
+  }
+
+  // Comments are deliberately isolated from financial order mutation. This
+  // path remains available after posting and must not trigger repricing.
+  if (!hasCoreMutation) {
+    if (input.comment?.body) {
+      await prisma.orderComment.create({
+        data: {
+          orderId,
+          author: input.comment.author ?? "billing-ops",
+          body: input.comment.body,
+        },
+      });
+    }
+    return getOrder(orderId);
+  }
 
   const data: { notes?: string; orderDate?: Date; customerId?: string } = {};
   if (input.notes !== undefined) data.notes = input.notes;

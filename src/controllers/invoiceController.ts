@@ -2,6 +2,7 @@ import { prisma } from "../db";
 import { InvoiceModel, toInvoiceModel } from "../models/invoice";
 import { toTransmissionModel, TransmissionModel } from "../models/transmission";
 import { renderInvoicePdf } from "../services/pdf";
+import { calculateOrderPricing } from "../services/pricing";
 import {
   attachDocument,
   checkPortalJob,
@@ -119,13 +120,24 @@ export async function updateInvoice(
   invoiceId: string,
   input: { issueDate?: string; dueDate?: string }
 ): Promise<InvoiceModel> {
-  await prisma.invoice.update({
+  const invoice = await prisma.invoice.findUniqueOrThrow({
     where: { id: invoiceId },
+    select: { status: true },
+  });
+  if (invoice.status !== "DRAFT") {
+    throw new Error("Finalized invoice dates cannot be modified");
+  }
+
+  const updated = await prisma.invoice.updateMany({
+    where: { id: invoiceId, status: "DRAFT" },
     data: {
       issueDate: input.issueDate !== undefined ? new Date(input.issueDate) : undefined,
       dueDate: input.dueDate !== undefined ? new Date(input.dueDate) : undefined,
     },
   });
+  if (updated.count !== 1) {
+    throw new Error("Invoice was finalized while dates were being updated");
+  }
   return getInvoice(invoiceId);
 }
 
@@ -201,68 +213,55 @@ export async function syncDraftInvoice(orderId: string): Promise<void> {
 // invoice is stamped POSTED.
 export async function postInvoice(invoiceId: string): Promise<InvoiceModel> {
   const invoice = await prisma.invoice.findUniqueOrThrow({ where: { id: invoiceId } });
+  if (invoice.status !== "DRAFT") {
+    return getInvoice(invoiceId);
+  }
 
-  const order = await prisma.order.findUniqueOrThrow({
-    where: { id: invoice.orderId },
-    include: { customer: true, items: { include: { product: true, rate: true } } },
-  });
-  const combos = await prisma.comboDiscount.findMany({
-    where: { OR: [{ customerId: order.customerId }, { customerId: null }] },
-    include: { products: true },
-  });
-  const idsInOrder = order.items.map((item) => item.productId);
-  const finalLines = order.items.map((item) => {
-    let unitPrice = item.rate.unitPrice;
-    const tiers =
-      (item.rate.tiers as unknown as
-        | { upTo: number | null; unitPrice: number; floor?: number | null; ceiling?: number | null }[]
-        | null) ?? [];
-    if (tiers.length > 0 && item.quantity > 0) {
-      let total = 0;
-      let lower = 0;
-      for (const interval of [...tiers].sort(
-        (a, b) => (a.upTo ?? Infinity) - (b.upTo ?? Infinity)
-      )) {
-        const upper = interval.upTo ?? Infinity;
-        const units = Math.min(item.quantity, upper) - lower;
-        if (units > 0) {
-          let charge = units * interval.unitPrice;
-          if (interval.floor != null && charge < interval.floor) charge = interval.floor;
-          if (interval.ceiling != null && charge > interval.ceiling) charge = interval.ceiling;
-          total += charge;
-        }
-        lower = upper;
-        if (upper >= item.quantity) break;
-      }
-      unitPrice = total / item.quantity;
+  await prisma.$transaction(async (tx) => {
+    // Claim the one-way transition before calculating or replacing lines. On
+    // Postgres this conditional update serializes concurrent posting attempts;
+    // a failed transaction rolls the claim back with every dependent write.
+    const claimed = await tx.invoice.updateMany({
+      where: { id: invoiceId, status: "DRAFT" },
+      data: { status: "POSTED", postedAt: new Date() },
+    });
+    if (claimed.count === 0) return;
+
+    const order = await tx.order.findUniqueOrThrow({
+      where: { id: invoice.orderId },
+      include: { customer: true, items: { include: { product: true, rate: true } } },
+    });
+    const combos = await tx.comboDiscount.findMany({
+      where: { OR: [{ customerId: order.customerId }, { customerId: null }] },
+      include: { products: true },
+    });
+    const pricing = calculateOrderPricing(order.items, combos);
+    const finalLines = order.items.map((item, index) => {
+      const pricedItem = pricing.items[index];
+      return {
+        description: `${item.product.name} @ ${item.product.unit}`,
+        quantity: item.quantity,
+        unitPrice: pricedItem.unitPrice,
+        amount: pricedItem.amount,
+      };
+    });
+
+    for (const pricedItem of pricing.items) {
+      await tx.orderItem.update({
+        where: { id: pricedItem.id },
+        data: { unitPrice: pricedItem.unitPrice },
+      });
     }
-    for (const combo of combos) {
-      const comboProductIds = combo.products.map((p) => p.id);
-      if (
-        comboProductIds.every((pid) => idsInOrder.includes(pid)) &&
-        comboProductIds.includes(item.productId)
-      ) {
-        unitPrice = unitPrice * (1 - combo.percentOff / 100);
-      }
-    }
-    return {
-      description: `${item.product.name} @ ${item.product.unit}`,
-      quantity: item.quantity,
-      unitPrice,
-      amount: unitPrice * item.quantity,
-    };
+    await tx.invoiceLine.deleteMany({ where: { invoiceId } });
+    await tx.invoice.update({
+      where: { id: invoiceId },
+      data: {
+        total: pricing.total,
+        lines: { create: finalLines },
+      },
+    });
   });
 
-  await prisma.invoiceLine.deleteMany({ where: { invoiceId } });
-  await prisma.invoice.update({
-    where: { id: invoiceId },
-    data: {
-      status: "POSTED",
-      postedAt: new Date(),
-      total: finalLines.reduce((sum, line) => sum + line.amount, 0),
-      lines: { create: finalLines },
-    },
-  });
   return getInvoice(invoiceId);
 }
 
@@ -270,6 +269,24 @@ export async function sendInvoice(invoiceId: string, method: string): Promise<In
   const invoice = await prisma.invoice.findUniqueOrThrow({
     where: { id: invoiceId },
     include: { customer: true, lines: true },
+  });
+  if (!["EMAIL", "PORTAL", "API"].includes(method)) {
+    throw new Error(`Unknown transmission method: ${method}`);
+  }
+  if (invoice.postedAt === null) {
+    throw new Error("Only finalized invoices can be transmitted");
+  }
+
+  // Rendering is a required part of every transmission. Complete it before
+  // invoking a provider or recording any successful transmission state.
+  const pdf = renderInvoicePdf({
+    number: invoice.number,
+    customerName: invoice.customer.name,
+    billingAddress: invoice.customer.billingAddress,
+    issueDate: invoice.issueDate,
+    dueDate: invoice.dueDate,
+    total: invoice.total,
+    lines: invoice.lines,
   });
 
   let result: { status: string; detail: string; externalJobId?: string };
@@ -280,32 +297,25 @@ export async function sendInvoice(invoiceId: string, method: string): Promise<In
   } else if (method === "API") {
     result = submitToClearinghouse(invoice.customer.clearinghouseId ?? "unknown", invoice.number);
   } else {
-    throw new Error(`Unknown transmission method: ${method}`);
+    throw new Error(`Unsupported transmission method: ${method}`);
   }
 
-  const transmission = await prisma.transmission.create({
-    data: {
-      invoiceId,
-      method,
-      status: result.status,
-      externalJobId: result.externalJobId ?? null,
-      detail: result.detail,
-    },
-  });
-  await prisma.invoice.update({ where: { id: invoiceId }, data: { status: "SENT" } });
+  attachDocument(method, result.externalJobId ?? invoice.id, pdf);
 
-  // Generate the invoice PDF and hand it off for delivery.
-  const pdf = renderInvoicePdf({
-    number: invoice.number,
-    customerName: invoice.customer.name,
-    billingAddress: invoice.customer.billingAddress,
-    issueDate: invoice.issueDate,
-    dueDate: invoice.dueDate,
-    total: invoice.total,
-    lines: invoice.lines,
+  await prisma.$transaction(async (tx) => {
+    await tx.transmission.create({
+      data: {
+        invoiceId,
+        method,
+        status: result.status,
+        externalJobId: result.externalJobId ?? null,
+        detail: result.detail,
+      },
+    });
+    // Invoice-level delivery semantics remain OPEN-TX-001. Preserve the
+    // existing aggregate status until that broader state model is approved.
+    await tx.invoice.update({ where: { id: invoiceId }, data: { status: "SENT" } });
   });
-  attachDocument(method, transmission.externalJobId ?? transmission.id, pdf);
-
   return getInvoice(invoiceId);
 }
 
